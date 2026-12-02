@@ -89,6 +89,7 @@ ones you actually run a name, and tag the dashboard tile so a mixed grid stays r
 |---|---|
 | `codex` (default) | `codex` |
 | `claude` | `claude` |
+| `agy` | `agy` |
 
 The dashboard's `n` asks which agent before it asks for a name, and only offers the ones
 installed — so with a single agent on `PATH` it goes straight to the name, and with
