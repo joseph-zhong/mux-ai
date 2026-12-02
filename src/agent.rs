@@ -19,6 +19,10 @@ pub const PRESETS: &[Agent] = &[
         name: "claude",
         command: "claude",
     },
+    Agent {
+        name: "agy",
+        command: "agy",
+    },
 ];
 
 pub const DEFAULT: &str = "codex";
@@ -76,6 +80,11 @@ mod tests {
     }
 
     #[test]
+    fn agy_is_a_preset() {
+        assert_eq!(resolve("agy").unwrap().command, "agy");
+    }
+
+    #[test]
     fn on_path_finds_a_ubiquitous_binary_and_not_a_made_up_one() {
         assert!(on_path("sh"));
         assert!(!on_path("muxai-no-such-agent"));
@@ -90,6 +99,9 @@ mod tests {
     #[test]
     fn unknown_agent_lists_the_known_ones() {
         let err = resolve("gpt").unwrap_err().to_string();
-        assert!(err.contains("claude") && err.contains("codex"), "{err}");
+        assert!(
+            err.contains("claude") && err.contains("codex") && err.contains("agy"),
+            "{err}"
+        );
     }
 }
