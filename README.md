@@ -18,21 +18,21 @@ see [`PHONE_ACCESS.md`](PHONE_ACCESS.md).
 Runtime prerequisites either way: `tmux` and `git`. See
 [Dependencies](#dependencies) below.
 
-**Prebuilt binary (macOS, no Rust needed).** One universal binary, Apple Silicon and
-Intel:
+**Prebuilt binary.** The installer selects the universal macOS binary (Apple Silicon
+and Intel) or the Linux binary for your architecture (x86-64 or ARM64). The Linux
+binaries are built on Ubuntu 22.04 and require glibc 2.35 or newer.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/joseph-zhong/mux-ai/main/install.sh | sh
 ```
 
 It drops `muxai` in `~/.local/bin` and prints a PATH hint if that directory isn't on
-your `PATH`. Override with `MUXAI_INSTALL_DIR=/usr/local/bin` or pin a version with
-`MUXAI_VERSION=v0.1.0`.
+your `PATH`. Set `MUXAI_INSTALL_DIR` to choose another directory or `MUXAI_VERSION`
+to select a release tag. On Linux, use a release that provides a Linux archive or
+build from source.
 
-While this repo is private the plain download 404s, and the script falls back to the
-GitHub CLI — so recipients need `brew install gh`, `gh auth login`, and read access to
-the repo. Once the repo is public the one-liner works unauthenticated, with no script
-change.
+The installer verifies the archive against its published SHA-256 checksum. For private
+repositories, it can download through the GitHub CLI after `gh auth login`.
 
 **From source.** Needs Rust stable via [rustup](https://rustup.rs):
 
@@ -134,7 +134,8 @@ process that shells out to `tmux`/`git` and reads/writes the store.
   prebuilt binary needs no toolchain. No MSRV pinned yet.
 - Crate dependencies (ratatui, crossterm, clap, sysinfo, serde, chrono, dirs) are
   pulled by Cargo — nothing else to install manually.
-- **macOS only.** Not built, tested, or supported anywhere else.
+- **Supported platforms** — macOS (Apple Silicon and Intel) and Linux (x86-64 and
+  ARM64).
 
 ## Known gotchas & trade-offs
 
@@ -176,7 +177,7 @@ GitHub issues.
 
 `.github/workflows/ci.yml` runs on every pull request and every push to `main`:
 `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, a release build, and a
-smoke test that the built binary starts, on macOS.
+smoke test that the built binary starts on macOS and on Linux x86-64 and ARM64.
 
 Actions are pinned to commit SHAs rather than tags, since both workflows can write to
 the repo and one publishes binaries people download. Dependabot moves those pins, and
@@ -184,14 +185,13 @@ the crate dependencies, on a monthly schedule.
 
 ## Releasing
 
-Releases are cut by tag. `.github/workflows/release.yml` builds both macOS
-architectures, fuses them with `lipo` into one universal binary, and attaches the
-tarball and its `.sha256` to a GitHub Release. The workflow refuses to run if the tag
-and the `version` in `Cargo.toml` disagree.
+Releases are cut by tag. `.github/workflows/release.yml` builds a universal macOS
+binary and native Linux binaries for x86-64 and ARM64. Once all builds pass, the
+workflow publishes their tarballs and SHA-256 checksums in one GitHub Release. The
+tag must match the `version` in `Cargo.toml`.
 
 ```sh
-# 1. bump the version, commit it on a PR, merge
-sed -i '' 's/^version = .*/version = "0.2.0"/' Cargo.toml
+# 1. update the version in Cargo.toml and Cargo.lock, then merge the PR
 
 # 2. tag the merged commit — after the PR is merged, not before, or the tag lands
 #    on a commit the workflow does not exist on yet

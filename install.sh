@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Install the latest muxai release binary on macOS.
+# Install the latest muxai release binary on macOS or Linux.
 #
 #   curl -fsSL https://raw.githubusercontent.com/joseph-zhong/mux-ai/main/install.sh | sh
 #
@@ -14,7 +14,18 @@ VERSION="${MUXAI_VERSION:-latest}"
 
 die() { echo "install.sh: $*" >&2; exit 1; }
 
-[ "$(uname -s)" = "Darwin" ] || die "muxai is macOS only"
+os="$(uname -s)"
+case "$os" in
+  Darwin) platform=macos-universal ;;
+  Linux)
+    arch="$(uname -m)"
+    case "$arch" in
+      x86_64|aarch64) platform="linux-$arch" ;;
+      *) die "unsupported Linux architecture: $arch (supported: x86_64, aarch64)" ;;
+    esac
+    ;;
+  *) die "unsupported operating system: $os (supported: macOS, Linux)" ;;
+esac
 
 for dep in tmux git; do
   command -v "$dep" >/dev/null 2>&1 || echo "install.sh: warning: '$dep' is not on your PATH; muxai needs it at runtime" >&2
@@ -32,31 +43,46 @@ else
   tag="$VERSION"
 fi
 
-asset() { echo "muxai-$1-macos-universal.tar.gz"; }
+asset() { echo "muxai-$1-$platform.tar.gz"; }
 
-if [ -n "${tag:-}" ] && curl -fsSL -o "$tmp/$(asset "$tag")" \
-     "https://github.com/$REPO/releases/download/$tag/$(asset "$tag")" 2>/dev/null; then
-  curl -fsSL -o "$tmp/$(asset "$tag").sha256" \
-    "https://github.com/$REPO/releases/download/$tag/$(asset "$tag").sha256"
-else
-  command -v gh >/dev/null 2>&1 || die "could not download the release. The repo is private — install the GitHub CLI (brew install gh), run 'gh auth login', and try again."
+download() {
+  archive="$(asset "$1")"
+  url="https://github.com/$REPO/releases/download/$1"
+  curl -fsSL -o "$tmp/$archive" "$url/$archive" 2>/dev/null &&
+    curl -fsSL -o "$tmp/$archive.sha256" "$url/$archive.sha256" 2>/dev/null
+}
+
+if [ -z "$tag" ] || ! download "$tag"; then
+  command -v gh >/dev/null 2>&1 ||
+    die "could not download $platform assets for ${tag:-$VERSION} from $REPO. Check the release assets. For private repos, install the GitHub CLI and run 'gh auth login'."
   if [ "$VERSION" = "latest" ]; then
     tag="$(gh release view --repo "$REPO" --json tagName --jq .tagName)" \
       || die "no releases found on $REPO (or you lack access)"
   fi
-  gh release download "$tag" --repo "$REPO" --dir "$tmp" \
-    --pattern 'muxai-*-macos-universal.tar.gz*' \
-    || die "could not download release $tag from $REPO"
+  archive="$(asset "$tag")"
+  gh release download "$tag" --repo "$REPO" --dir "$tmp" --clobber \
+    --pattern "$archive" --pattern "$archive.sha256" \
+    || die "could not download $platform assets for $tag from $REPO"
 fi
 
-cd "$tmp"
-shasum -a 256 -c "$(asset "$tag").sha256" >/dev/null || die "checksum mismatch on $(asset "$tag")"
-tar -xzf "$(asset "$tag")"
+archive="$(asset "$tag")"
+[ -f "$tmp/$archive" ] && [ -f "$tmp/$archive.sha256" ] ||
+  die "release $tag is missing the archive or checksum for $platform"
+if [ "$os" = "Darwin" ]; then
+  (cd "$tmp" && shasum -a 256 -c "$archive.sha256") >/dev/null ||
+    die "checksum mismatch on $archive"
+else
+  (cd "$tmp" && sha256sum -c "$archive.sha256") >/dev/null ||
+    die "checksum mismatch on $archive"
+fi
+tar -xzf "$tmp/$archive" -C "$tmp"
 
 mkdir -p "$INSTALL_DIR"
-install -m 755 muxai "$INSTALL_DIR/muxai"
+install -m 755 "$tmp/muxai" "$INSTALL_DIR/muxai"
 # Browser-downloaded tarballs carry a quarantine flag that Gatekeeper refuses to run.
-xattr -d com.apple.quarantine "$INSTALL_DIR/muxai" 2>/dev/null || true
+if [ "$os" = "Darwin" ]; then
+  xattr -d com.apple.quarantine "$INSTALL_DIR/muxai" 2>/dev/null || true
+fi
 
 echo "installed muxai $tag to $INSTALL_DIR/muxai"
 case ":$PATH:" in

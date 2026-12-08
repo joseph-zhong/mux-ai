@@ -9,20 +9,34 @@ on:
         description: 'Tag to build and release (e.g. v0.1.0)'
         required: true
 
-# Two tags pushed close together must not race for the same release.
+# A manual run and a tag push for the same tag must not publish concurrently.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  # Provenance attestation, so a downloaded binary can be traced to this workflow.
-  id-token: write
-  attestations: write
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  macos:
-    runs-on: macos-14
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: macos-universal
+          - runner: ubuntu-22.04
+            platform: linux-x86_64
+          - runner: ubuntu-22.04-arm
+            platform: linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -31,33 +45,28 @@ jobs:
       - name: Resolve version
         id: version
         run: |
-          tag="${{ inputs.tag || github.ref_name }}"
-          version="${tag#v}"
+          version="${RELEASE_TAG#v}"
           manifest=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ "$version" != "$manifest" ]; then
-            echo "tag $tag does not match Cargo.toml version $manifest" >&2
+            echo "tag $RELEASE_TAG does not match Cargo.toml version $manifest" >&2
             exit 1
           fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - name: Add targets
+      - name: Add macOS targets
+        if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
-      # Nothing else between here and publishing gates correctness, so a red test
-      # would otherwise ship.
       - name: Test
         run: cargo test --locked
 
-      - name: Build both architectures
+      - name: Build macOS universal binary
+        if: runner.os == 'macOS'
         run: |
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
-
-      - name: Fuse into a universal binary
-        run: |
           mkdir -p dist
           lipo -create -output dist/muxai \
             target/aarch64-apple-darwin/release/muxai \
@@ -66,8 +75,13 @@ jobs:
           lipo -info dist/muxai
           codesign --sign - --force dist/muxai
 
-      # The fused, stripped, signed binary is what users run. Confirm it starts and
-      # reports the version this tag claims, before it is packaged.
+      - name: Build Linux binary
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked
+          mkdir -p dist
+          install -m 755 target/release/muxai dist/muxai
+
       - name: Smoke test the artifact
         run: |
           got=$(./dist/muxai --version)
@@ -76,10 +90,16 @@ jobs:
 
       - name: Package
         id: package
+        env:
+          PLATFORM: ${{ matrix.platform }}
         run: |
-          asset="muxai-${{ steps.version.outputs.tag }}-macos-universal.tar.gz"
+          asset="muxai-$RELEASE_TAG-$PLATFORM.tar.gz"
           tar -czf "$asset" -C dist muxai
-          shasum -a 256 "$asset" > "$asset.sha256"
+          if [ "$RUNNER_OS" = macOS ]; then
+            shasum -a 256 "$asset" > "$asset.sha256"
+          else
+            sha256sum "$asset" > "$asset.sha256"
+          fi
           cat "$asset.sha256"
           echo "asset=$asset" >> "$GITHUB_OUTPUT"
 
@@ -88,13 +108,34 @@ jobs:
         with:
           subject-path: ${{ steps.package.outputs.asset }}
 
+      - name: Upload release files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.platform }}
+          path: |
+            ${{ steps.package.outputs.asset }}
+            ${{ steps.package.outputs.asset }}.sha256
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-files
+          merge-multiple: true
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ steps.version.outputs.tag }}" \
-            --repo "${{ github.repository }}" \
-            --title "muxai ${{ steps.version.outputs.tag }}" \
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "muxai $RELEASE_TAG" \
             --generate-notes \
-            "${{ steps.package.outputs.asset }}" \
-            "${{ steps.package.outputs.asset }}.sha256"
+            release-files/*
