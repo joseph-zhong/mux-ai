@@ -156,18 +156,24 @@ fn configure_mouse() -> Result<()> {
 /// Dashboard tiles are much narrower than a real terminal. Re-wrapping a session's
 /// 80-column output into a 44-column tile is what shreds the text, so instead we size
 /// each window to its tile and let the agent inside wrap its own output correctly.
-/// tmux only honours `resize-window` while `window-size` is `manual`; under the default
-/// (`latest`) it snaps the window back to the last client's size.
 ///
-/// `resize-window` also marks the window *permanently* manually-sized — flipping the
-/// `window-size` option back is not enough to undo it, which is why attaching used to
-/// leave the session stuck inside a tile-sized box in the corner of the terminal. The
-/// two hooks undo it for attaches made outside the dashboard: on attach, and on every
-/// later terminal resize, `-A` snaps the window to the attached client. They only fire
-/// when a client exists, i.e. only while someone is attached — the dashboard itself is
-/// not a tmux client, so tile sizing is untouched.
+/// `resize-window` automatically flips `window-size` to `manual` on the target window,
+/// so the global `window-size` option can stay at `latest`. Setting `window-size` to
+/// `manual` globally segfaults tmux 3.3a (`default_window_size` dereferences a null
+/// window pointer) whenever a second session or window is spawned; resetting the global
+/// option to `latest` avoids that crash and disarms servers left behind by older muxai.
+///
+/// Because `resize-window` leaves the window itself in `manual` mode, the two hooks
+/// undo it for attaches made outside the dashboard: on attach, and on every later
+/// terminal resize, `-A` snaps the window to the attached client. They only fire when a
+/// client exists, i.e. only while someone is attached — the dashboard itself is not a
+/// tmux client, so tile sizing is untouched.
 fn configure_window_sizing() -> Result<()> {
-    run_ok(tmux().args(["set-option", "-g", "window-size", "manual"]))?;
+    configure_window_sizing_with(tmux)
+}
+
+fn configure_window_sizing_with(mut tmux: impl FnMut() -> Command) -> Result<()> {
+    run_ok(tmux().args(["set-option", "-g", "window-size", "latest"]))?;
     run_ok(tmux().args(["set-hook", "-g", "client-attached", "resize-window -A"]))?;
     run_ok(tmux().args(["set-hook", "-g", "client-resized", "resize-window -A"]))?;
     Ok(())
@@ -397,9 +403,13 @@ pub fn kill_session(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_sessions, parse_window_sizes, sanitize_name};
+    use super::{
+        configure_window_sizing_with, parse_sessions, parse_window_sizes, run_ok, sanitize_name,
+    };
     use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::process::Command;
 
     #[test]
     fn window_sizes_carry_the_measured_size_and_attach_state() {
@@ -429,5 +439,59 @@ mod tests {
         assert_eq!(sanitize_name("fix-josephzho.ng"), "fix-josephzho-ng");
         assert_eq!(sanitize_name("a:b.c"), "a-b-c");
         assert_eq!(sanitize_name("already-fine"), "already-fine");
+    }
+
+    #[test]
+    fn window_sizing_keeps_tiles_sized_and_allows_spawning_a_second_session() {
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "muxai-tmux-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.join("sock");
+        let tmux_sock = || {
+            let mut cmd = Command::new("tmux");
+            cmd.arg("-S").arg(&sock);
+            cmd
+        };
+
+        let result = (|| -> anyhow::Result<()> {
+            run_ok(
+                tmux_sock()
+                    .args(["-f", "/dev/null", "new-session", "-d", "-s", "first"])
+                    .arg("sleep 30"),
+            )?;
+            // Simulate a server previously poisoned with global `window-size manual`
+            // (which segfaults tmux 3.3a on the next `new-session`).
+            run_ok(tmux_sock().args(["set-option", "-g", "window-size", "manual"]))?;
+            configure_window_sizing_with(tmux_sock)?;
+            run_ok(tmux_sock().args(["resize-window", "-t", "first", "-x", "44", "-y", "12"]))?;
+            run_ok(
+                tmux_sock()
+                    .args(["new-session", "-d", "-s", "second"])
+                    .arg("sleep 30"),
+            )?;
+            let out = run_ok(tmux_sock().args([
+                "list-sessions",
+                "-F",
+                "#{session_name}\t#{window_width}\t#{window_height}\t#{session_attached}",
+            ]))?;
+            let sizes = parse_window_sizes(&out);
+            assert_eq!(sizes.get("first"), Some(&(44, 12, false)));
+            assert!(sizes.contains_key("second"));
+            Ok(())
+        })();
+
+        let _ = tmux_sock().arg("kill-server").output();
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
     }
 }
