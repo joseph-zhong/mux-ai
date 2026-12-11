@@ -118,15 +118,81 @@ pub fn list_all(repo_root: &Path) -> Result<Vec<Worktree>> {
     Ok(found)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum StageOutcome {
+    /// Moved into `<repo>/.muxai/trash` so recursive deletion can happen in the background.
+    Staged(PathBuf),
+    /// Removed immediately (for example, a missing/prunable worktree whose directory is
+    /// already gone, or a worktree Git could not move into `.muxai/trash`).
+    Removed,
+}
+
 fn trash_root(repo_root: &Path) -> PathBuf {
     repo_root.join(".muxai/trash")
+}
+
+fn is_registered(repo_root: &Path, path: &Path) -> Result<bool> {
+    let out = run_ok(git(repo_root).args(["worktree", "list", "--porcelain"]))?;
+    Ok(out
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .any(|registered| Path::new(registered) == path))
+}
+
+fn repair(repo_root: &Path) -> Result<()> {
+    run_ok(git(repo_root).args(["worktree", "repair"]))?;
+    Ok(())
+}
+
+fn move_worktree(repo_root: &Path, from: &Path, to: &Path) -> Result<()> {
+    // Pass `--force` twice so locked worktrees (e.g. left behind by Claude Code) can
+    // still be moved once the user has confirmed removal.
+    run_ok(git(repo_root).args([
+        "worktree",
+        "move",
+        "--force",
+        "--force",
+        &from.to_string_lossy(),
+        &to.to_string_lossy(),
+    ]))?;
+    Ok(())
+}
+
+fn remove_worktree(repo_root: &Path, path: &Path) -> Result<()> {
+    // Pass `--force` twice so dirty, missing, and locked worktrees all unregister cleanly.
+    run_ok(git(repo_root).args([
+        "worktree",
+        "remove",
+        "--force",
+        "--force",
+        &path.to_string_lossy(),
+    ]))?;
+    Ok(())
 }
 
 /// Moves a worktree out of the dashboard with a same-filesystem rename. The expensive
 /// recursive deletion can then happen in the background. Git continues to register the
 /// staged path, making interrupted cleanup discoverable on the next dashboard launch.
-pub fn stage_remove(repo_root: &Path, path: &Path) -> Result<PathBuf> {
+///
+/// Missing worktrees (deleted externally or left behind after a repo move) have nothing
+/// on disk to stage and are unregistered immediately. Worktrees whose `.git` backlink is
+/// stale are repaired before retrying; worktrees Git still cannot move (e.g. cross-device
+/// or containing submodules) fall back to direct removal.
+pub fn stage_remove(repo_root: &Path, path: &Path) -> Result<StageOutcome> {
+    if path == repo_root {
+        bail!("refusing to remove main worktree {}", repo_root.display());
+    }
     let root = worktree_root(repo_root);
+    if path == root {
+        bail!("refusing to remove worktree root {}", root.display());
+    }
+    if path.symlink_metadata().is_err() {
+        if is_registered(repo_root, path)? {
+            remove_registered(repo_root, path)?;
+        }
+        return Ok(StageOutcome::Removed);
+    }
+
     let name = path
         .strip_prefix(&root)
         .ok()
@@ -134,9 +200,6 @@ pub fn stage_remove(repo_root: &Path, path: &Path) -> Result<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| path.file_name().map(PathBuf::from))
         .with_context(|| format!("could not name worktree {}", path.display()))?;
-    if name.as_os_str().is_empty() {
-        bail!("refusing to remove worktree root {}", root.display());
-    }
     let trash = trash_root(repo_root);
     let staged = trash.join(name);
     if staged.exists() {
@@ -148,14 +211,21 @@ pub fn stage_remove(repo_root: &Path, path: &Path) -> Result<PathBuf> {
     if let Some(parent) = staged.parent() {
         fs::create_dir_all(parent)?;
     }
-    run_ok(git(repo_root).args([
-        "worktree",
-        "move",
-        "--force",
-        &path.to_string_lossy(),
-        &staged.to_string_lossy(),
-    ]))?;
-    Ok(staged)
+
+    if move_worktree(repo_root, path, &staged).is_ok() {
+        return Ok(StageOutcome::Staged(staged));
+    }
+
+    // Moving the main repo leaves linked worktrees with a stale `.git` backlink, which
+    // makes `git worktree move` fail validation. Repair and retry before falling back.
+    if repair(repo_root).is_ok() && move_worktree(repo_root, path, &staged).is_ok() {
+        return Ok(StageOutcome::Staged(staged));
+    }
+
+    // Some valid worktrees cannot be moved into `.muxai/trash` (for example, cross-device
+    // moves or worktrees with submodules). Remove them in place instead.
+    remove_worktree(repo_root, path)?;
+    Ok(StageOutcome::Removed)
 }
 
 /// Staged removals are a durable cleanup queue. They are outside the dashboard's
@@ -214,17 +284,25 @@ pub fn create(repo_root: &Path, name: &str, branch: &str) -> Result<PathBuf> {
 }
 
 pub fn remove(repo_root: &Path, path: &Path) -> Result<()> {
-    if path.exists() {
+    if path.symlink_metadata().is_ok() || is_registered(repo_root, path)? {
         remove_registered(repo_root, path)?;
     }
     Ok(())
 }
 
-/// Removes a path known to be registered even if an earlier attempt deleted its last
-/// directory entry before being interrupted.
+/// Removes a path known to be registered even if it is locked, its directory is already
+/// gone, or its `.git` backlink is stale after moving the main repository.
 pub fn remove_registered(repo_root: &Path, path: &Path) -> Result<()> {
-    run_ok(git(repo_root).args(["worktree", "remove", "--force", &path.to_string_lossy()]))?;
-    Ok(())
+    match remove_worktree(repo_root, path) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if path.symlink_metadata().is_ok() && repair(repo_root).is_ok() {
+                remove_worktree(repo_root, path)
+            } else {
+                Err(first_err)
+            }
+        }
+    }
 }
 
 pub fn prune(repo_root: &Path) -> Result<()> {
@@ -321,7 +399,9 @@ mod tests {
         let repo = tmp_repo();
         let active = create(&repo, "team/alpha", "team/alpha").unwrap();
 
-        let staged = stage_remove(&repo, &active).unwrap();
+        let StageOutcome::Staged(staged) = stage_remove(&repo, &active).unwrap() else {
+            panic!("expected existing worktree to be staged");
+        };
 
         assert!(!active.exists());
         assert!(staged.exists());
@@ -352,7 +432,9 @@ mod tests {
         ]))
         .unwrap();
 
-        let staged = stage_remove(&repo, &external).unwrap();
+        let StageOutcome::Staged(staged) = stage_remove(&repo, &external).unwrap() else {
+            panic!("expected external worktree to be staged");
+        };
 
         assert!(!external.exists());
         assert!(staged.exists());
@@ -373,6 +455,141 @@ mod tests {
         assert!(stage_remove(&repo, &active).is_err());
         assert!(active.exists());
         assert_eq!(list(&repo).unwrap().len(), 1);
+
+        fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn stages_and_removes_a_locked_worktree() {
+        let repo = tmp_repo();
+        let locked = repo.with_extension("locked-worktree");
+        run_ok(git(&repo).args([
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "locked-branch",
+            &locked.to_string_lossy(),
+        ]))
+        .unwrap();
+        run_ok(git(&repo).args([
+            "worktree",
+            "lock",
+            "--reason",
+            "claude session",
+            &locked.to_string_lossy(),
+        ]))
+        .unwrap();
+
+        let StageOutcome::Staged(staged) = stage_remove(&repo, &locked).unwrap() else {
+            panic!("expected existing locked worktree to be staged");
+        };
+        assert!(!locked.exists());
+        assert!(staged.exists());
+        assert!(list_all(&repo).unwrap().is_empty());
+
+        remove_registered(&repo, &staged).unwrap();
+        assert!(!staged.exists());
+        assert!(pending_removals(&repo).unwrap().is_empty());
+
+        fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn removes_missing_unlocked_and_locked_worktrees_immediately() {
+        let repo = tmp_repo();
+        let unlocked = repo.with_extension("missing-unlocked");
+        let locked = repo.with_extension("missing-locked");
+        for (branch, path) in [("u", &unlocked), ("l", &locked)] {
+            run_ok(git(&repo).args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                &path.to_string_lossy(),
+            ]))
+            .unwrap();
+        }
+        run_ok(git(&repo).args([
+            "worktree",
+            "lock",
+            "--reason",
+            "claude session",
+            &locked.to_string_lossy(),
+        ]))
+        .unwrap();
+        fs::remove_dir_all(&unlocked).unwrap();
+        fs::remove_dir_all(&locked).unwrap();
+
+        assert_eq!(
+            stage_remove(&repo, &unlocked).unwrap(),
+            StageOutcome::Removed
+        );
+        assert_eq!(stage_remove(&repo, &locked).unwrap(), StageOutcome::Removed);
+        assert!(list_all(&repo).unwrap().is_empty());
+        assert!(pending_removals(&repo).unwrap().is_empty());
+
+        fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn repairs_and_stages_a_worktree_after_moving_the_main_repo() {
+        let old_repo = tmp_repo();
+        let external = old_repo.with_extension("external-moved");
+        run_ok(git(&old_repo).args([
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "moved-branch",
+            &external.to_string_lossy(),
+        ]))
+        .unwrap();
+
+        let new_repo = old_repo.with_extension("relocated-repo");
+        fs::rename(&old_repo, &new_repo).unwrap();
+
+        let StageOutcome::Staged(staged) = stage_remove(&new_repo, &external).unwrap() else {
+            panic!("expected repaired worktree to be staged");
+        };
+        assert!(!external.exists());
+        assert!(staged.exists());
+        assert!(list_all(&new_repo).unwrap().is_empty());
+
+        remove_registered(&new_repo, &staged).unwrap();
+        assert!(!staged.exists());
+        assert!(pending_removals(&new_repo).unwrap().is_empty());
+
+        fs::remove_dir_all(&new_repo).unwrap();
+    }
+
+    #[test]
+    fn removes_an_unregistered_missing_worktree_as_a_noop() {
+        let repo = tmp_repo();
+        let ghost = worktree_root(&repo).join("already-gone");
+
+        assert_eq!(stage_remove(&repo, &ghost).unwrap(), StageOutcome::Removed);
+
+        fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn cli_remove_unregisters_missing_and_locked_worktrees() {
+        let repo = tmp_repo();
+        let gone_locked = create(&repo, "gone-locked", "gone-locked").unwrap();
+        run_ok(git(&repo).args([
+            "worktree",
+            "lock",
+            "--reason",
+            "stale lock",
+            &gone_locked.to_string_lossy(),
+        ]))
+        .unwrap();
+        fs::remove_dir_all(&gone_locked).unwrap();
+
+        remove(&repo, &gone_locked).unwrap();
+        assert!(list_all(&repo).unwrap().is_empty());
 
         fs::remove_dir_all(&repo).unwrap();
     }
