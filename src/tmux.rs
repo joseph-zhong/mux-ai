@@ -432,8 +432,16 @@ mod tests {
         let socket = format!("muxai-test-{}", std::process::id());
         let _guard = ServerGuard(socket.clone());
 
-        run_ok(tmux_on(&socket).args(["-f", "/dev/null", "new-session", "-d", "-s", "s1", "sleep 30"]))
-            .expect("create first session");
+        run_ok(tmux_on(&socket).args([
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "s1",
+            "sleep 30",
+        ]))
+        .expect("create first session");
         configure_window_sizing_on(&socket).expect("configure window sizing");
         resize_window_on(&socket, "s1", 60, 20).expect("resize first session");
 
