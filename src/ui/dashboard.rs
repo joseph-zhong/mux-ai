@@ -566,7 +566,7 @@ fn event_loop(
                                     ));
                                 } else {
                                     match worktree::stage_remove(&repo_root, &path) {
-                                        Ok(staged) => {
+                                        Ok(outcome) => {
                                             state.tiles.remove(state.selected);
                                             if let Some(tmux_session) = &tmux_session {
                                                 state.panes.remove(tmux_session);
@@ -575,29 +575,44 @@ fn event_loop(
                                                 state.selected =
                                                     state.tiles.len().saturating_sub(1);
                                             }
-                                            let queued = state
-                                                .cleanup_tx
-                                                .send(CleanupJob {
-                                                    name: name.clone(),
-                                                    repo_root,
-                                                    path: staged,
-                                                })
-                                                .is_ok();
                                             let metadata_removed =
                                                 store.remove_by_worktree(&path).is_ok();
-                                            state.message = Some(match (queued, metadata_removed) {
-                                                (true, true) => {
-                                                    format!("removing '{name}' in background")
+                                            state.message = Some(match outcome {
+                                                worktree::StageOutcome::Staged(staged) => {
+                                                    let queued = state
+                                                        .cleanup_tx
+                                                        .send(CleanupJob {
+                                                            name: name.clone(),
+                                                            repo_root,
+                                                            path: staged,
+                                                        })
+                                                        .is_ok();
+                                                    match (queued, metadata_removed) {
+                                                        (true, true) => {
+                                                            format!(
+                                                                "removing '{name}' in background"
+                                                            )
+                                                        }
+                                                        (false, true) => format!(
+                                                            "'{name}' moved to trash; cleanup will retry next launch"
+                                                        ),
+                                                        (true, false) => format!(
+                                                            "removing '{name}'; could not update session metadata"
+                                                        ),
+                                                        (false, false) => format!(
+                                                            "'{name}' moved to trash; cleanup and metadata update are pending"
+                                                        ),
+                                                    }
                                                 }
-                                                (false, true) => format!(
-                                                    "'{name}' moved to trash; cleanup will retry next launch"
-                                                ),
-                                                (true, false) => format!(
-                                                    "removing '{name}'; could not update session metadata"
-                                                ),
-                                                (false, false) => format!(
-                                                    "'{name}' moved to trash; cleanup and metadata update are pending"
-                                                ),
+                                                worktree::StageOutcome::Removed => {
+                                                    if metadata_removed {
+                                                        format!("removed '{name}'")
+                                                    } else {
+                                                        format!(
+                                                            "removed '{name}'; could not update session metadata"
+                                                        )
+                                                    }
+                                                }
                                             });
                                         }
                                         Err(e) => {
