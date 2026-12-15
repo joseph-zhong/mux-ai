@@ -1,5 +1,5 @@
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, DisableFocusChange, EnableFocusChange, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::session_store::{worktree_root, SessionStore};
 use crate::{agent, create_session, tmux, worktree};
@@ -23,6 +23,11 @@ const POLL_INTERVAL: Duration = Duration::from_millis(300);
 /// Re-scanning git and tmux costs two subprocesses, so it runs slower than the pane
 /// poll — fast enough that a session created in another muxai window shows up on its own.
 const DISCOVER_INTERVAL: Duration = Duration::from_secs(2);
+/// How often the active dashboard renews its per-session sizing lease in tmux.
+const OWNER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+/// A lease older than this is treated as expired so another open dashboard can take over
+/// tile sizing if the previous owner crashed or is suspended inside an attach.
+const OWNER_LEASE_TTL_SECS: u64 = 6;
 const PANE_LINES: u16 = 200;
 
 /// Legibility floor for a tile. Below this a cell shows nothing useful, so we'd rather
@@ -91,6 +96,27 @@ struct AppState {
     agents: Vec<&'static agent::Agent>,
     cleanup_tx: Sender<CleanupJob>,
     cleanup_rx: Receiver<CleanupResult>,
+    /// Unique identifier for this dashboard when coordinating tmux window sizing.
+    owner_id: String,
+    /// Set on startup, focus gain, resize, user input, and detach so the active dashboard
+    /// takes over sizing instead of ping-ponging with background dashboards.
+    claim_ownership: bool,
+    last_owner_heartbeat: Instant,
+}
+
+fn make_owner_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl AppState {
@@ -266,7 +292,7 @@ pub fn run() -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableFocusChange)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -284,11 +310,19 @@ pub fn run() -> Result<()> {
         agents: agent::available(),
         cleanup_tx,
         cleanup_rx,
+        owner_id: make_owner_id(),
+        claim_ownership: true,
+        last_owner_heartbeat: Instant::now() - OWNER_HEARTBEAT_INTERVAL,
     };
     let result = event_loop(&mut terminal, &mut store, &mut state);
+    release_owned_windows(&state);
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableFocusChange,
+        LeaveAlternateScreen
+    )?;
     terminal.show_cursor()?;
     result
 }
@@ -373,221 +407,226 @@ fn event_loop(
         terminal.draw(|f| draw(f, state))?;
 
         if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
+            match event::read()? {
+                Event::FocusGained | Event::Resize(_, _) => {
+                    state.claim_ownership = true;
+                    last_poll = Instant::now() - POLL_INTERVAL;
                 }
-                let mut attach_name = None;
-                match &mut state.mode {
-                    Mode::Normal => {
-                        let len = state.tiles.len();
-                        match key.code {
-                            KeyCode::Char('q') => break,
-                            KeyCode::Char('a') => {
-                                state.show_all_worktrees = !state.show_all_worktrees;
-                                state.message = Some(if state.show_all_worktrees {
-                                    "showing all linked worktrees".to_string()
-                                } else {
-                                    "showing muxai sessions only".to_string()
-                                });
-                                refresh(state);
-                            }
-                            KeyCode::Right => {
-                                if len > 0 && state.selected + 1 < len {
-                                    state.selected += 1;
-                                }
-                            }
-                            KeyCode::Left => {
-                                if state.selected > 0 {
-                                    state.selected -= 1;
-                                }
-                            }
-                            KeyCode::Down => {
-                                if len > 0 && state.selected + state.cols < len {
-                                    state.selected += state.cols;
-                                }
-                            }
-                            KeyCode::Up => {
-                                if state.selected >= state.cols {
-                                    state.selected -= state.cols;
-                                }
-                            }
-                            KeyCode::Enter => {
-                                let Some((path, tmux_session)) =
-                                    state.tiles.get(state.selected).map(|tile| {
-                                        (tile.worktree_path.clone(), tile.tmux_session.clone())
-                                    })
-                                else {
-                                    continue;
-                                };
-                                let name = if let Some(name) = tmux_session {
-                                    name
-                                } else {
-                                    match restart(store, &path) {
-                                        Ok(name) => {
-                                            state.message = Some(format!("restarted '{name}'"));
-                                            name
-                                        }
-                                        Err(e) => {
-                                            state.message = Some(format!("restart error: {e}"));
-                                            continue;
-                                        }
-                                    }
-                                };
-                                attach_name = Some(name);
-                            }
-                            KeyCode::Char('n') => {
-                                let repo_root = state
-                                    .tiles
-                                    .get(state.selected)
-                                    .map(|tile| tile.repo_root.clone())
-                                    .or_else(|| {
-                                        (state.repo_roots.len() == 1)
-                                            .then(|| state.repo_roots[0].clone())
+                Event::Key(key) => {
+                    if key.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    let mut attach_name = None;
+                    match &mut state.mode {
+                        Mode::Normal => {
+                            let len = state.tiles.len();
+                            match key.code {
+                                KeyCode::Char('q') => break,
+                                KeyCode::Char('a') => {
+                                    state.show_all_worktrees = !state.show_all_worktrees;
+                                    state.message = Some(if state.show_all_worktrees {
+                                        "showing all linked worktrees".to_string()
+                                    } else {
+                                        "showing muxai sessions only".to_string()
                                     });
-                                state.mode = match (state.agents.len(), repo_root) {
-                                    (_, None) => {
-                                        state.message = Some(
+                                    refresh(state);
+                                }
+                                KeyCode::Right => {
+                                    if len > 0 && state.selected + 1 < len {
+                                        state.selected += 1;
+                                    }
+                                }
+                                KeyCode::Left => {
+                                    if state.selected > 0 {
+                                        state.selected -= 1;
+                                    }
+                                }
+                                KeyCode::Down => {
+                                    if len > 0 && state.selected + state.cols < len {
+                                        state.selected += state.cols;
+                                    }
+                                }
+                                KeyCode::Up => {
+                                    if state.selected >= state.cols {
+                                        state.selected -= state.cols;
+                                    }
+                                }
+                                KeyCode::Enter => {
+                                    let Some((path, tmux_session)) =
+                                        state.tiles.get(state.selected).map(|tile| {
+                                            (tile.worktree_path.clone(), tile.tmux_session.clone())
+                                        })
+                                    else {
+                                        continue;
+                                    };
+                                    let name = if let Some(name) = tmux_session {
+                                        name
+                                    } else {
+                                        match restart(store, &path) {
+                                            Ok(name) => {
+                                                state.message = Some(format!("restarted '{name}'"));
+                                                name
+                                            }
+                                            Err(e) => {
+                                                state.message = Some(format!("restart error: {e}"));
+                                                continue;
+                                            }
+                                        }
+                                    };
+                                    attach_name = Some(name);
+                                }
+                                KeyCode::Char('n') => {
+                                    let repo_root = state
+                                        .tiles
+                                        .get(state.selected)
+                                        .map(|tile| tile.repo_root.clone())
+                                        .or_else(|| {
+                                            (state.repo_roots.len() == 1)
+                                                .then(|| state.repo_roots[0].clone())
+                                        });
+                                    state.mode = match (state.agents.len(), repo_root) {
+                                        (_, None) => {
+                                            state.message = Some(
                                             "no target repository; use `muxai new --repo <path>`"
                                                 .to_string(),
                                         );
-                                        Mode::Normal
+                                            Mode::Normal
+                                        }
+                                        (0, Some(_)) => {
+                                            state.message = Some(format!(
+                                                "no agent installed — looked for {} on PATH",
+                                                agent::all_names().join(", ")
+                                            ));
+                                            Mode::Normal
+                                        }
+                                        // Nothing to choose between: go straight to the name.
+                                        (1, Some(repo_root)) => Mode::NewInput {
+                                            name: String::new(),
+                                            agent: 0,
+                                            repo_root,
+                                        },
+                                        (_, Some(repo_root)) => Mode::NewAgent {
+                                            agent: 0,
+                                            repo_root,
+                                        },
+                                    };
+                                }
+                                KeyCode::Char('k') if len > 0 => {
+                                    state.mode = Mode::ConfirmKill;
+                                }
+                                _ => {}
+                            }
+                        }
+                        Mode::NewAgent { agent, repo_root } => {
+                            let len = state.agents.len();
+                            match key.code {
+                                KeyCode::Right | KeyCode::Tab => *agent = (*agent + 1) % len,
+                                KeyCode::Left => *agent = (*agent + len - 1) % len,
+                                KeyCode::Char(c) if c.is_ascii_digit() => {
+                                    if let Some(i) = c.to_digit(10).and_then(|d| d.checked_sub(1)) {
+                                        if (i as usize) < len {
+                                            *agent = i as usize;
+                                        }
                                     }
-                                    (0, Some(_)) => {
-                                        state.message = Some(format!(
-                                            "no agent installed — looked for {} on PATH",
-                                            agent::all_names().join(", ")
-                                        ));
-                                        Mode::Normal
-                                    }
-                                    // Nothing to choose between: go straight to the name.
-                                    (1, Some(repo_root)) => Mode::NewInput {
+                                }
+                                KeyCode::Enter => {
+                                    let agent = *agent;
+                                    state.mode = Mode::NewInput {
                                         name: String::new(),
-                                        agent: 0,
-                                        repo_root,
-                                    },
-                                    (_, Some(repo_root)) => Mode::NewAgent {
-                                        agent: 0,
-                                        repo_root,
-                                    },
-                                };
-                            }
-                            KeyCode::Char('k') if len > 0 => {
-                                state.mode = Mode::ConfirmKill;
-                            }
-                            _ => {}
-                        }
-                    }
-                    Mode::NewAgent { agent, repo_root } => {
-                        let len = state.agents.len();
-                        match key.code {
-                            KeyCode::Right | KeyCode::Tab => *agent = (*agent + 1) % len,
-                            KeyCode::Left => *agent = (*agent + len - 1) % len,
-                            KeyCode::Char(c) if c.is_ascii_digit() => {
-                                if let Some(i) = c.to_digit(10).and_then(|d| d.checked_sub(1)) {
-                                    if (i as usize) < len {
-                                        *agent = i as usize;
-                                    }
+                                        agent,
+                                        repo_root: repo_root.clone(),
+                                    };
                                 }
+                                KeyCode::Esc => state.mode = Mode::Normal,
+                                _ => {}
                             }
+                        }
+                        Mode::NewInput {
+                            name: buf,
+                            agent,
+                            repo_root,
+                        } => match key.code {
                             KeyCode::Enter => {
-                                let agent = *agent;
-                                state.mode = Mode::NewInput {
-                                    name: String::new(),
-                                    agent,
-                                    repo_root: repo_root.clone(),
-                                };
-                            }
-                            KeyCode::Esc => state.mode = Mode::Normal,
-                            _ => {}
-                        }
-                    }
-                    Mode::NewInput {
-                        name: buf,
-                        agent,
-                        repo_root,
-                    } => match key.code {
-                        KeyCode::Enter => {
-                            let name = buf.trim().to_string();
-                            let preset = state.agents[*agent];
-                            let repo_root = repo_root.clone();
-                            state.mode = Mode::Normal;
-                            if !name.is_empty() {
-                                match create_session(
-                                    store,
-                                    &repo_root,
-                                    &name,
-                                    None,
-                                    preset.name,
-                                    preset.command,
-                                ) {
-                                    Ok(launch) => {
-                                        let verb = if launch.recovered {
-                                            "recovered"
-                                        } else {
-                                            "created"
-                                        };
-                                        state.message = Some(format!(
-                                            "{verb} '{}' ({})",
-                                            launch.session.name, launch.session.agent
-                                        ));
-                                        attach_name = Some(launch.session.name);
+                                let name = buf.trim().to_string();
+                                let preset = state.agents[*agent];
+                                let repo_root = repo_root.clone();
+                                state.mode = Mode::Normal;
+                                if !name.is_empty() {
+                                    match create_session(
+                                        store,
+                                        &repo_root,
+                                        &name,
+                                        None,
+                                        preset.name,
+                                        preset.command,
+                                    ) {
+                                        Ok(launch) => {
+                                            let verb = if launch.recovered {
+                                                "recovered"
+                                            } else {
+                                                "created"
+                                            };
+                                            state.message = Some(format!(
+                                                "{verb} '{}' ({})",
+                                                launch.session.name, launch.session.agent
+                                            ));
+                                            attach_name = Some(launch.session.name);
+                                        }
+                                        Err(e) => state.message = Some(format!("error: {e}")),
                                     }
-                                    Err(e) => state.message = Some(format!("error: {e}")),
+                                    refresh(state);
                                 }
-                                refresh(state);
                             }
-                        }
-                        KeyCode::Tab => *agent = (*agent + 1) % state.agents.len(),
-                        KeyCode::Esc => state.mode = Mode::Normal,
-                        KeyCode::Backspace => {
-                            buf.pop();
-                        }
-                        KeyCode::Char(c) => buf.push(c),
-                        _ => {}
-                    },
-                    Mode::ConfirmKill => match key.code {
-                        KeyCode::Char('y') => {
-                            if let Some((name, repo_root, path, tmux_session)) =
-                                state.tiles.get(state.selected).map(|tile| {
-                                    (
-                                        tile.name.clone(),
-                                        tile.repo_root.clone(),
-                                        tile.worktree_path.clone(),
-                                        tile.tmux_session.clone(),
-                                    )
-                                })
-                            {
-                                let stop_result =
-                                    tmux_session.as_deref().map(stop_session).transpose();
-                                if let Err(e) = stop_result {
-                                    state.message = Some(format!(
+                            KeyCode::Tab => *agent = (*agent + 1) % state.agents.len(),
+                            KeyCode::Esc => state.mode = Mode::Normal,
+                            KeyCode::Backspace => {
+                                buf.pop();
+                            }
+                            KeyCode::Char(c) => buf.push(c),
+                            _ => {}
+                        },
+                        Mode::ConfirmKill => match key.code {
+                            KeyCode::Char('y') => {
+                                if let Some((name, repo_root, path, tmux_session)) =
+                                    state.tiles.get(state.selected).map(|tile| {
+                                        (
+                                            tile.name.clone(),
+                                            tile.repo_root.clone(),
+                                            tile.worktree_path.clone(),
+                                            tile.tmux_session.clone(),
+                                        )
+                                    })
+                                {
+                                    let stop_result =
+                                        tmux_session.as_deref().map(stop_session).transpose();
+                                    if let Err(e) = stop_result {
+                                        state.message = Some(format!(
                                         "could not stop '{name}': {e}; worktree was left in place"
                                     ));
-                                } else {
-                                    match worktree::stage_remove(&repo_root, &path) {
-                                        Ok(outcome) => {
-                                            state.tiles.remove(state.selected);
-                                            if let Some(tmux_session) = &tmux_session {
-                                                state.panes.remove(tmux_session);
-                                            }
-                                            if state.selected >= state.tiles.len() {
-                                                state.selected =
-                                                    state.tiles.len().saturating_sub(1);
-                                            }
-                                            let metadata_removed =
-                                                store.remove_by_worktree(&path).is_ok();
-                                            state.message = Some(match outcome {
-                                                worktree::StageOutcome::Staged(staged) => {
-                                                    let queued = state
-                                                        .cleanup_tx
-                                                        .send(CleanupJob {
-                                                            name: name.clone(),
-                                                            repo_root,
-                                                            path: staged,
-                                                        })
-                                                        .is_ok();
-                                                    match (queued, metadata_removed) {
+                                    } else {
+                                        match worktree::stage_remove(&repo_root, &path) {
+                                            Ok(outcome) => {
+                                                state.tiles.remove(state.selected);
+                                                if let Some(tmux_session) = &tmux_session {
+                                                    state.panes.remove(tmux_session);
+                                                }
+                                                if state.selected >= state.tiles.len() {
+                                                    state.selected =
+                                                        state.tiles.len().saturating_sub(1);
+                                                }
+                                                let metadata_removed =
+                                                    store.remove_by_worktree(&path).is_ok();
+                                                state.message = Some(match outcome {
+                                                    worktree::StageOutcome::Staged(staged) => {
+                                                        let queued = state
+                                                            .cleanup_tx
+                                                            .send(CleanupJob {
+                                                                name: name.clone(),
+                                                                repo_root,
+                                                                path: staged,
+                                                            })
+                                                            .is_ok();
+                                                        match (queued, metadata_removed) {
                                                         (true, true) => {
                                                             format!(
                                                                 "removing '{name}' in background"
@@ -603,35 +642,39 @@ fn event_loop(
                                                             "'{name}' moved to trash; cleanup and metadata update are pending"
                                                         ),
                                                     }
-                                                }
-                                                worktree::StageOutcome::Removed => {
-                                                    if metadata_removed {
-                                                        format!("removed '{name}'")
-                                                    } else {
-                                                        format!(
+                                                    }
+                                                    worktree::StageOutcome::Removed => {
+                                                        if metadata_removed {
+                                                            format!("removed '{name}'")
+                                                        } else {
+                                                            format!(
                                                             "removed '{name}'; could not update session metadata"
                                                         )
+                                                        }
                                                     }
-                                                }
-                                            });
-                                        }
-                                        Err(e) => {
-                                            state.message = Some(format!(
+                                                });
+                                            }
+                                            Err(e) => {
+                                                state.message = Some(format!(
                                                 "could not remove '{name}': {e}; worktree was left in place"
                                             ));
-                                            refresh(state);
+                                                refresh(state);
+                                            }
                                         }
                                     }
                                 }
+                                state.mode = Mode::Normal;
                             }
-                            state.mode = Mode::Normal;
-                        }
-                        _ => state.mode = Mode::Normal,
-                    },
+                            _ => state.mode = Mode::Normal,
+                        },
+                    }
+                    state.claim_ownership = true;
+                    if let Some(name) = attach_name {
+                        attach_session(terminal, state, &name)?;
+                        last_poll = Instant::now() - POLL_INTERVAL;
+                    }
                 }
-                if let Some(name) = attach_name {
-                    attach_session(terminal, state, &name)?;
-                }
+                _ => {}
             }
         }
     }
@@ -646,12 +689,21 @@ fn attach_session(
     // The pushed tile size outlives the attach.
     let _ = tmux::follow_client(name);
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableFocusChange,
+        LeaveAlternateScreen
+    )?;
     let attach_result = tmux::attach(name);
     enable_raw_mode()?;
-    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableFocusChange
+    )?;
     terminal.clear()?;
     refresh(state);
+    state.claim_ownership = true;
     if let Some(selected) = state
         .tiles
         .iter()
@@ -770,7 +822,12 @@ fn pick_cols(n: usize, area: Rect) -> usize {
 /// Size each tmux window to the tile it renders into, so the agent inside wraps its own
 /// output at the tile width. Without this we re-wrap 80-column text into a 44-column
 /// cell and every line comes out shredded.
-fn sync_window_sizes(state: &AppState, area: Rect) {
+///
+/// Only the dashboard that holds the `@muxai-owner` lease for a session resizes it. A
+/// dashboard claims the lease on startup, focus gain, resize, keypress, or detach;
+/// background dashboards yield until they become active or the lease expires, preventing
+/// differently-sized dashboards from fighting over window dimensions every poll.
+fn sync_window_sizes(state: &mut AppState, area: Rect) {
     if state.tiles.is_empty() {
         return;
     }
@@ -784,33 +841,95 @@ fn sync_window_sizes(state: &AppState, area: Rect) {
     let Ok(live) = tmux::window_sizes() else {
         return;
     };
-    for name in stale_windows(&state.tiles, &live, (inner_w, inner_h)) {
+    let now = unix_now();
+    let renew_heartbeat = state.last_owner_heartbeat.elapsed() >= OWNER_HEARTBEAT_INTERVAL;
+    let plan = plan_window_sync(
+        &state.tiles,
+        &live,
+        (inner_w, inner_h),
+        &state.owner_id,
+        now,
+        state.claim_ownership,
+        renew_heartbeat,
+    );
+    state.claim_ownership = false;
+    if !plan.claim.is_empty() || renew_heartbeat {
+        state.last_owner_heartbeat = Instant::now();
+    }
+    for name in plan.claim {
+        let _ = tmux::set_window_owner(&name, &state.owner_id, now);
+    }
+    for name in plan.resize {
         // Best-effort: a session that died between poll and resize just retries later.
         let _ = tmux::resize_window(&name, inner_w, inner_h);
     }
 }
 
-/// Running sessions whose tmux window is not the size of the tile it renders into.
-/// The size has to be measured, not remembered: `client-attached`, `client-resized`
-/// and a second dashboard on a differently-sized terminal all resize a window behind
-/// this one's back, and a dashboard that trusts what it last pushed never puts such a
-/// window back — its tile then shows the left slice of a much wider render forever.
-/// A session someone is attached to right now is left alone: resizing that one shrinks
-/// it under them, leaving tmux's dotted background round the edge of their terminal.
-fn stale_windows(
+/// Release leases held by this dashboard on clean exit so another open dashboard can
+/// immediately reclaim tile sizing on its next poll instead of waiting for TTL expiry.
+fn release_owned_windows(state: &AppState) {
+    let Ok(live) = tmux::window_sizes() else {
+        return;
+    };
+    for (name, window) in live {
+        if window
+            .owner
+            .as_ref()
+            .is_some_and(|lease| lease.id == state.owner_id)
+        {
+            let _ = tmux::clear_window_owner(&name);
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WindowSyncPlan {
+    claim: Vec<String>,
+    resize: Vec<String>,
+}
+
+fn lease_active_for_other(owner: Option<&tmux::OwnerLease>, self_id: &str, now: u64) -> bool {
+    matches!(
+        owner,
+        Some(lease)
+            if lease.id != self_id && now.saturating_sub(lease.updated_at) < OWNER_LEASE_TTL_SECS
+    )
+}
+
+/// Decide which live sessions this dashboard should claim/renew and which unattached ones
+/// it should resize to `target`. Sessions currently leased to another live dashboard are
+/// left alone unless `claim_ownership` is set (user interacted with or focused this window).
+/// Attached sessions are never resized so we never shrink a window underneath a live client.
+fn plan_window_sync(
     tiles: &[Tile],
-    live: &HashMap<String, (u16, u16, bool)>,
+    live: &HashMap<String, tmux::WindowState>,
     target: (u16, u16),
-) -> Vec<String> {
-    tiles
-        .iter()
-        .filter_map(|tile| tile.tmux_session.as_ref().map(|session| (tile, session)))
-        .filter(|(_, session)| match live.get(*session) {
-            Some(&(w, h, attached)) => !attached && (w, h) != target,
-            None => false,
-        })
-        .map(|(_, session)| session.clone())
-        .collect()
+    owner_id: &str,
+    now: u64,
+    claim_ownership: bool,
+    renew_heartbeat: bool,
+) -> WindowSyncPlan {
+    let mut plan = WindowSyncPlan::default();
+    for session in tiles.iter().filter_map(|tile| tile.tmux_session.as_deref()) {
+        let Some(window) = live.get(session) else {
+            continue;
+        };
+        let owned_by_other = lease_active_for_other(window.owner.as_ref(), owner_id, now);
+        if !claim_ownership && owned_by_other {
+            continue;
+        }
+        let already_ours = window
+            .owner
+            .as_ref()
+            .is_some_and(|lease| lease.id == owner_id);
+        if claim_ownership || !already_ours || renew_heartbeat {
+            plan.claim.push(session.to_string());
+        }
+        if !window.attached && (window.width, window.height) != target {
+            plan.resize.push(session.to_string());
+        }
+    }
+    plan
 }
 
 fn draw_grid(f: &mut Frame, area: Rect, state: &mut AppState) {
@@ -1108,31 +1227,230 @@ mod tests {
         }
     }
 
+    fn window_state(
+        width: u16,
+        height: u16,
+        attached: bool,
+        owner: Option<(&str, u64)>,
+    ) -> tmux::WindowState {
+        tmux::WindowState {
+            width,
+            height,
+            attached,
+            owner: owner.map(|(id, updated_at)| tmux::OwnerLease {
+                id: id.to_string(),
+                updated_at,
+            }),
+        }
+    }
+
+    fn test_state(tiles: Vec<Tile>) -> AppState {
+        let (cleanup_tx, _cleanup_jobs) = mpsc::channel();
+        let (_cleanup_results, cleanup_rx) = mpsc::channel();
+        AppState {
+            selected: 0,
+            cols: 1,
+            tiles,
+            panes: HashMap::new(),
+            mode: Mode::Normal,
+            message: None,
+            light_bg: false,
+            repo_roots: vec![PathBuf::from("/tmp")],
+            show_all_worktrees: true,
+            agents: Vec::new(),
+            cleanup_tx,
+            cleanup_rx,
+            owner_id: "dash-a".to_string(),
+            claim_ownership: false,
+            last_owner_heartbeat: Instant::now(),
+        }
+    }
+
     #[test]
     fn a_window_resized_behind_our_back_is_stale() {
         // The bug this guards: attaching from another terminal fires tmux's
         // client-attached hook, which snaps the window to that terminal's size. The
-        // old code cached what it had asked for and so never put the window back.
+        // owning dashboard must put the window back once that client detaches.
         let tiles = [tile("a", true), tile("b", true)];
         let live = HashMap::from([
-            ("a".to_string(), (142, 59, false)),
-            ("b".to_string(), (288, 186, false)),
+            (
+                "a".to_string(),
+                window_state(142, 59, false, Some(("dash-a", 100))),
+            ),
+            (
+                "b".to_string(),
+                window_state(288, 186, false, Some(("dash-a", 100))),
+            ),
         ]);
-        assert_eq!(stale_windows(&tiles, &live, (142, 59)), ["b"]);
+        let plan = plan_window_sync(&tiles, &live, (142, 59), "dash-a", 101, false, false);
+        assert!(plan.claim.is_empty());
+        assert_eq!(plan.resize, ["b"]);
     }
 
     #[test]
     fn an_attached_session_is_left_at_its_terminals_size() {
         let tiles = [tile("a", true)];
-        let live = HashMap::from([("a".to_string(), (288, 186, true))]);
-        assert!(stale_windows(&tiles, &live, (142, 59)).is_empty());
+        let live = HashMap::from([("a".to_string(), window_state(288, 186, true, None))]);
+        let plan = plan_window_sync(&tiles, &live, (142, 59), "dash-a", 100, true, false);
+        assert_eq!(plan.claim, ["a"]);
+        assert!(plan.resize.is_empty());
     }
 
     #[test]
     fn stopped_and_unknown_sessions_are_not_resized() {
         let tiles = [tile("stopped", false), tile("gone", true)];
-        let live = HashMap::from([("stopped".to_string(), (288, 186, false))]);
-        assert!(stale_windows(&tiles, &live, (142, 59)).is_empty());
+        let live = HashMap::from([("stopped".to_string(), window_state(288, 186, false, None))]);
+        let plan = plan_window_sync(&tiles, &live, (142, 59), "dash-a", 100, true, false);
+        assert!(plan.claim.is_empty());
+        assert!(plan.resize.is_empty());
+    }
+
+    #[test]
+    fn background_dashboard_yields_to_fresh_owner_lease() {
+        let tiles = [tile("a", true), tile("b", true)];
+        let live = HashMap::from([
+            (
+                "a".to_string(),
+                window_state(200, 60, false, Some(("dash-b", 100))),
+            ),
+            (
+                "b".to_string(),
+                window_state(200, 60, false, Some(("dash-b", 100))),
+            ),
+        ]);
+        let plan = plan_window_sync(&tiles, &live, (90, 30), "dash-a", 103, false, true);
+        assert!(plan.claim.is_empty());
+        assert!(plan.resize.is_empty());
+    }
+
+    #[test]
+    fn active_dashboard_claims_and_resizes_when_focused_or_interacted() {
+        let tiles = [tile("a", true)];
+        let live = HashMap::from([(
+            "a".to_string(),
+            window_state(200, 60, false, Some(("dash-b", 100))),
+        )]);
+        let plan = plan_window_sync(&tiles, &live, (90, 30), "dash-a", 101, true, false);
+        assert_eq!(plan.claim, ["a"]);
+        assert_eq!(plan.resize, ["a"]);
+    }
+
+    #[test]
+    fn expired_owner_lease_is_reclaimed_automatically() {
+        let tiles = [tile("a", true)];
+        let live = HashMap::from([(
+            "a".to_string(),
+            window_state(200, 60, false, Some(("dash-b", 100))),
+        )]);
+        let plan = plan_window_sync(
+            &tiles,
+            &live,
+            (90, 30),
+            "dash-a",
+            100 + OWNER_LEASE_TTL_SECS,
+            false,
+            false,
+        );
+        assert_eq!(plan.claim, ["a"]);
+        assert_eq!(plan.resize, ["a"]);
+    }
+
+    #[test]
+    fn two_differently_sized_dashboards_do_not_ping_pong() {
+        let tiles = [tile("a", true), tile("b", true)];
+        let mut live = HashMap::from([
+            ("a".to_string(), window_state(80, 24, false, None)),
+            ("b".to_string(), window_state(80, 24, false, None)),
+        ]);
+
+        let apply = |live: &mut HashMap<String, tmux::WindowState>,
+                     target: (u16, u16),
+                     owner_id: &str,
+                     now: u64,
+                     claim: bool,
+                     renew: bool|
+         -> usize {
+            let plan = plan_window_sync(&tiles, live, target, owner_id, now, claim, renew);
+            for name in &plan.claim {
+                live.get_mut(name).unwrap().owner = Some(tmux::OwnerLease {
+                    id: owner_id.to_string(),
+                    updated_at: now,
+                });
+            }
+            for name in &plan.resize {
+                let w = live.get_mut(name).unwrap();
+                w.width = target.0;
+                w.height = target.1;
+            }
+            plan.resize.len()
+        };
+
+        // Dashboard A opens and claims; Dashboard B opens and claims.
+        assert_eq!(apply(&mut live, (200, 60), "dash-a", 100, true, false), 2);
+        assert_eq!(apply(&mut live, (90, 30), "dash-b", 101, true, false), 2);
+
+        // Alternating passive polls with periodic heartbeats produce zero further resizes.
+        let mut total_resizes = 0;
+        for tick in 0..20u64 {
+            let now = 101 + tick;
+            let renew = tick % 2 == 0;
+            total_resizes += apply(&mut live, (200, 60), "dash-a", now, false, renew);
+            total_resizes += apply(&mut live, (90, 30), "dash-b", now, false, renew);
+        }
+        assert_eq!(total_resizes, 0);
+        assert_eq!((live["a"].width, live["a"].height), (90, 30));
+
+        // User focuses Dashboard A -> one clean handoff, then zero resizes again.
+        assert_eq!(apply(&mut live, (200, 60), "dash-a", 122, true, false), 2);
+        assert_eq!(apply(&mut live, (90, 30), "dash-b", 122, false, true), 0);
+        assert_eq!((live["a"].width, live["a"].height), (200, 60));
+    }
+
+    #[test]
+    fn large_terminal_above_u16_max_cells_renders_status_line_without_wrapping() {
+        use ratatui::backend::TestBackend;
+        use ratatui::buffer::Buffer;
+
+        // 652 x 150 = 97,800 cells (> u16::MAX = 65,535). ratatui 0.29 truncated
+        // Buffer::pos_of(i) with `i as u16`, wrapping rows past y=100 onto y=0..49.
+        let (w, h) = (652u16, 150u16);
+        let probe = Buffer::empty(Rect::new(0, 0, w, h));
+        assert_eq!(
+            probe.pos_of(65_536),
+            ((65_536 % w as usize) as u16, (65_536 / w as usize) as u16)
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("test backend");
+        let mut state = test_state(vec![
+            tile("t1", true),
+            tile("t2", true),
+            tile("t3", true),
+            tile("t4", true),
+            tile("t5", true),
+            tile("t6", true),
+        ]);
+        state.message = Some("STATUS_MARKER_BOTTOM_ROW".to_string());
+
+        terminal
+            .draw(|f| draw(f, &mut state))
+            .expect("draw large terminal");
+
+        let buf = terminal.backend().buffer();
+        let bottom_row: String = (0..w).map(|x| buf[(x, h - 1)].symbol()).collect();
+        assert!(
+            bottom_row.starts_with("STATUS_MARKER_BOTTOM_ROW"),
+            "expected status marker at bottom row y={}, got {:?}",
+            h - 1,
+            bottom_row.trim()
+        );
+        // Must not wrap onto the top half of the screen.
+        for y in 0..h - 1 {
+            let row: String = (0..w).map(|x| buf[(x, y)].symbol()).collect();
+            assert!(
+                !row.contains("STATUS_MARKER_BOTTOM_ROW"),
+                "status marker wrapped onto row y={y}"
+            );
+        }
     }
 
     #[test]
@@ -1144,22 +1462,8 @@ mod tests {
 
     #[test]
     fn refresh_keeps_the_same_session_selected_when_tiles_move() {
-        let (cleanup_tx, _cleanup_jobs) = mpsc::channel();
-        let (_cleanup_results, cleanup_rx) = mpsc::channel();
-        let mut state = AppState {
-            selected: 1,
-            cols: 1,
-            tiles: vec![tile("beta", true), tile("gamma", true)],
-            panes: HashMap::new(),
-            mode: Mode::Normal,
-            message: None,
-            light_bg: false,
-            repo_roots: vec![PathBuf::from("/tmp")],
-            show_all_worktrees: true,
-            agents: Vec::new(),
-            cleanup_tx,
-            cleanup_rx,
-        };
+        let mut state = test_state(vec![tile("beta", true), tile("gamma", true)]);
+        state.selected = 1;
 
         replace_tiles(
             &mut state,
