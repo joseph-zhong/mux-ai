@@ -85,6 +85,7 @@ pub fn ensure_server() -> Result<()> {
     let _ = bind_reserved_keys();
     let _ = configure_status_bar();
     let _ = configure_mouse();
+    let _ = configure_clipboard();
     let _ = configure_window_sizing();
     Ok(())
 }
@@ -172,6 +173,23 @@ fn configure_mouse() -> Result<()> {
     Ok(())
 }
 
+/// Let full-screen agents copy to the outer terminal via OSC 52. tmux defaults
+/// `set-clipboard` to `external`, which exports only tmux copy-mode and drops
+/// OSC 52 emitted by pane apps; `allow-passthrough` (tmux 3.3+) also forwards
+/// DCS-wrapped sequences.
+fn configure_clipboard() -> Result<()> {
+    configure_clipboard_on(SOCKET)
+}
+
+fn configure_clipboard_on(socket: &str) -> Result<()> {
+    run_ok(tmux_on(socket).args(["set-option", "-s", "set-clipboard", "on"]))?;
+    // `allow-passthrough` was added in tmux 3.3; ignore on older versions.
+    let _ = tmux_on(socket)
+        .args(["set-option", "-gw", "allow-passthrough", "on"])
+        .output();
+    Ok(())
+}
+
 /// Dashboard tiles are much narrower than a real terminal. Re-wrapping a session's
 /// 80-column output into a 44-column tile is what shreds the text, so instead we size
 /// each window to its tile and let the agent inside wrap its own output correctly.
@@ -256,6 +274,7 @@ pub fn new_session(name: &str, cwd: &Path, command: &str) -> Result<()> {
         let _ = bind_reserved_keys();
         let _ = configure_status_bar();
         let _ = configure_mouse();
+        let _ = configure_clipboard();
         let _ = configure_window_sizing();
 
         // Run the agent inside the pane's interactive shell instead of replacing the
@@ -465,9 +484,9 @@ pub fn kill_session(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        clear_window_owner_on, configure_window_sizing_on, parse_sessions, parse_window_sizes,
-        resize_window_on, run_ok, sanitize_name, set_window_owner_on, tmux_on, window_sizes_on,
-        OwnerLease, WindowState,
+        clear_window_owner_on, configure_clipboard_on, configure_window_sizing_on, parse_sessions,
+        parse_window_sizes, resize_window_on, run_ok, sanitize_name, set_window_owner_on, tmux_on,
+        window_sizes_on, OwnerLease, WindowState,
     };
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -561,6 +580,43 @@ mod tests {
         clear_window_owner_on(&socket, "s1").expect("clear owner");
         let sizes = window_sizes_on(&socket).expect("read window sizes after clear");
         assert_eq!(sizes.get("s1").and_then(|w| w.owner.as_ref()), None);
+    }
+
+    #[test]
+    fn configure_clipboard_enables_osc52_from_pane_apps() {
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let socket = format!("muxai-clip-test-{}", std::process::id());
+        let _guard = ServerGuard(socket.clone());
+
+        run_ok(tmux_on(&socket).args([
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "s1",
+            "sleep 30",
+        ]))
+        .expect("create session");
+        run_ok(tmux_on(&socket).args(["set-option", "-s", "set-clipboard", "external"]))
+            .expect("seed set-clipboard to external");
+
+        configure_clipboard_on(&socket).expect("configure clipboard");
+
+        let clipboard = run_ok(tmux_on(&socket).args(["show-options", "-sv", "set-clipboard"]))
+            .expect("query set-clipboard");
+        assert_eq!(clipboard.trim(), "on");
+
+        // `allow-passthrough` was added in tmux 3.3; verify it whenever supported.
+        let passthrough = tmux_on(&socket)
+            .args(["show-options", "-gwv", "allow-passthrough"])
+            .output()
+            .expect("query allow-passthrough");
+        if passthrough.status.success() {
+            assert_eq!(String::from_utf8_lossy(&passthrough.stdout).trim(), "on");
+        }
     }
 
     #[test]
