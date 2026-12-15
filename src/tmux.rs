@@ -10,6 +10,21 @@ const SOCKET: &str = "muxai";
 const DETACH_KEY: &str = "C-\\";
 const KILL_KEY: &str = "C-k";
 const KILL_REQUEST_OPTION: &str = "@muxai-kill-requested";
+const OWNER_OPTION: &str = "@muxai-owner";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerLease {
+    pub id: String,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowState {
+    pub width: u16,
+    pub height: u16,
+    pub attached: bool,
+    pub owner: Option<OwnerLease>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AttachOutcome {
@@ -311,19 +326,20 @@ fn parse_sessions(out: &str) -> Vec<LiveSession> {
         .collect()
 }
 
-/// Every session's actual window size, plus whether a client is attached to it. The
-/// dashboard has to ask rather than remember what it last pushed: `client-attached`
-/// and `client-resized` resize a window to whatever terminal attaches to it, and a
-/// second dashboard on a differently-sized terminal sizes it to *its* tiles, so a
-/// window drifts behind our back and its tile ends up showing the left slice of a
-/// much wider render.
-pub fn window_sizes() -> Result<HashMap<String, (u16, u16, bool)>> {
-    let out = tmux()
-        .args([
-            "list-sessions",
-            "-F",
-            "#{session_name}\t#{window_width}\t#{window_height}\t#{session_attached}",
-        ])
+/// Every session's actual window size, attach state, and dashboard sizing lease. The
+/// dashboard measures live state rather than trusting what it last pushed, so a session
+/// snaps back after an external attach detaches, while the `@muxai-owner` lease keeps
+/// multiple open dashboards from fighting over the same window.
+pub fn window_sizes() -> Result<HashMap<String, WindowState>> {
+    window_sizes_on(SOCKET)
+}
+
+fn window_sizes_on(socket: &str) -> Result<HashMap<String, WindowState>> {
+    let format = format!(
+        "#{{session_name}}\t#{{window_width}}\t#{{window_height}}\t#{{session_attached}}\t#{{{OWNER_OPTION}}}"
+    );
+    let out = tmux_on(socket)
+        .args(["list-sessions", "-F", &format])
         .output()?;
     if !out.status.success() {
         return Ok(HashMap::new());
@@ -331,14 +347,54 @@ pub fn window_sizes() -> Result<HashMap<String, (u16, u16, bool)>> {
     Ok(parse_window_sizes(&String::from_utf8_lossy(&out.stdout)))
 }
 
-fn parse_window_sizes(out: &str) -> HashMap<String, (u16, u16, bool)> {
+pub fn set_window_owner(name: &str, id: &str, updated_at: u64) -> Result<()> {
+    set_window_owner_on(SOCKET, name, id, updated_at)
+}
+
+fn set_window_owner_on(socket: &str, name: &str, id: &str, updated_at: u64) -> Result<()> {
+    let value = format!("{id}:{updated_at}");
+    run_ok(tmux_on(socket).args(["set-option", "-t", name, OWNER_OPTION, &value]))?;
+    Ok(())
+}
+
+pub fn clear_window_owner(name: &str) -> Result<()> {
+    clear_window_owner_on(SOCKET, name)
+}
+
+fn clear_window_owner_on(socket: &str, name: &str) -> Result<()> {
+    run_ok(tmux_on(socket).args(["set-option", "-u", "-t", name, OWNER_OPTION]))?;
+    Ok(())
+}
+
+fn parse_owner_lease(raw: &str) -> Option<OwnerLease> {
+    let (id, ts) = raw.rsplit_once(':')?;
+    if id.is_empty() {
+        return None;
+    }
+    Some(OwnerLease {
+        id: id.to_string(),
+        updated_at: ts.parse().ok()?,
+    })
+}
+
+fn parse_window_sizes(out: &str) -> HashMap<String, WindowState> {
     out.lines()
         .filter_map(|l| {
             let mut f = l.split('\t');
             let name = f.next()?.to_string();
-            let w = f.next()?.parse().ok()?;
-            let h = f.next()?.parse().ok()?;
-            Some((name, (w, h, f.next()? != "0")))
+            let width = f.next()?.parse().ok()?;
+            let height = f.next()?.parse().ok()?;
+            let attached = f.next()? != "0";
+            let owner = f.next().and_then(parse_owner_lease);
+            Some((
+                name,
+                WindowState {
+                    width,
+                    height,
+                    attached,
+                    owner,
+                },
+            ))
         })
         .collect()
 }
@@ -409,8 +465,9 @@ pub fn kill_session(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        configure_window_sizing_on, parse_sessions, parse_window_sizes, resize_window_on, run_ok,
-        sanitize_name, tmux_on,
+        clear_window_owner_on, configure_window_sizing_on, parse_sessions, parse_window_sizes,
+        resize_window_on, run_ok, sanitize_name, set_window_owner_on, tmux_on, window_sizes_on,
+        OwnerLease, WindowState,
     };
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -451,26 +508,97 @@ mod tests {
             .expect("create second session without crashing tmux server");
         resize_window_on(&socket, "s2", 50, 18).expect("resize second session");
 
-        let out = run_ok(tmux_on(&socket).args([
-            "list-sessions",
-            "-F",
-            "#{session_name}\t#{window_width}\t#{window_height}\t#{session_attached}",
-        ]))
-        .expect("list sessions");
-        let sizes = parse_window_sizes(&out);
-        assert_eq!(sizes.get("s1"), Some(&(60, 20, false)));
-        assert_eq!(sizes.get("s2"), Some(&(50, 18, false)));
+        let sizes = window_sizes_on(&socket).expect("list sessions");
+        assert_eq!(
+            sizes.get("s1"),
+            Some(&WindowState {
+                width: 60,
+                height: 20,
+                attached: false,
+                owner: None,
+            })
+        );
+        assert_eq!(
+            sizes.get("s2"),
+            Some(&WindowState {
+                width: 50,
+                height: 18,
+                attached: false,
+                owner: None,
+            })
+        );
     }
 
     #[test]
-    fn window_sizes_carry_the_measured_size_and_attach_state() {
-        let out = "idle\t142\t59\t0\none-client\t288\t186\t1\ntwo-clients\t80\t24\t2\n";
+    fn window_owner_lease_roundtrips_through_tmux() {
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let socket = format!("muxai-owner-test-{}", std::process::id());
+        let _guard = ServerGuard(socket.clone());
+
+        run_ok(tmux_on(&socket).args([
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "s1",
+            "sleep 30",
+        ]))
+        .expect("create session");
+        set_window_owner_on(&socket, "s1", "123-456", 1_700_000_000).expect("set owner");
+
+        let sizes = window_sizes_on(&socket).expect("read window sizes");
+        assert_eq!(
+            sizes.get("s1").and_then(|w| w.owner.as_ref()),
+            Some(&OwnerLease {
+                id: "123-456".to_string(),
+                updated_at: 1_700_000_000,
+            })
+        );
+
+        clear_window_owner_on(&socket, "s1").expect("clear owner");
+        let sizes = window_sizes_on(&socket).expect("read window sizes after clear");
+        assert_eq!(sizes.get("s1").and_then(|w| w.owner.as_ref()), None);
+    }
+
+    #[test]
+    fn window_sizes_carry_the_measured_size_attach_state_and_owner() {
+        let out = "idle\t142\t59\t0\t\none-client\t288\t186\t1\t10-1:1700000000\ntwo-clients\t80\t24\t2\tbad\n";
         assert_eq!(
             parse_window_sizes(out),
             HashMap::from([
-                ("idle".to_string(), (142, 59, false)),
-                ("one-client".to_string(), (288, 186, true)),
-                ("two-clients".to_string(), (80, 24, true)),
+                (
+                    "idle".to_string(),
+                    WindowState {
+                        width: 142,
+                        height: 59,
+                        attached: false,
+                        owner: None,
+                    }
+                ),
+                (
+                    "one-client".to_string(),
+                    WindowState {
+                        width: 288,
+                        height: 186,
+                        attached: true,
+                        owner: Some(OwnerLease {
+                            id: "10-1".to_string(),
+                            updated_at: 1_700_000_000,
+                        }),
+                    }
+                ),
+                (
+                    "two-clients".to_string(),
+                    WindowState {
+                        width: 80,
+                        height: 24,
+                        attached: true,
+                        owner: None,
+                    }
+                ),
             ])
         );
         assert!(parse_window_sizes("").is_empty());
