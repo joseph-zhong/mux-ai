@@ -4,6 +4,7 @@ mod session_store;
 mod stats;
 mod tmux;
 mod ui;
+mod update;
 mod worktree;
 
 use anyhow::{Context, Result};
@@ -20,8 +21,23 @@ pub struct SessionLaunch {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(Command::Update {
+        version,
+        from_source,
+        path,
+        force,
+    }) = cli.command
+    {
+        return update::run(update::UpdateOptions {
+            version,
+            from_source,
+            path,
+            force,
+        });
+    }
     tmux::ensure_available()?;
     match cli.command.unwrap_or(Command::Dashboard) {
+        Command::Update { .. } => unreachable!("handled above"),
         Command::Dashboard => ui::dashboard::run(),
         Command::New {
             name,

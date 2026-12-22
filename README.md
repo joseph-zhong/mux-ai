@@ -44,6 +44,14 @@ cargo install --git https://github.com/joseph-zhong/mux-ai   # from anywhere (in
 cargo build --release                                        # or just build it
 ```
 
+**Updating.** Reinstall or upgrade the running `muxai` binary in place:
+
+```sh
+muxai update                 # latest GitHub release (verifies SHA-256)
+muxai update --from-source   # build and install latest main via cargo
+muxai update --path .        # build and install from a local checkout
+```
+
 **Verifying what you downloaded.** Every release asset is built by
 `.github/workflows/release.yml` and carries a signed provenance attestation, so you can
 confirm the binary came from this repo's workflow and not from someone else:
