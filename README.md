@@ -27,9 +27,11 @@ curl -fsSL https://raw.githubusercontent.com/joseph-zhong/mux-ai/main/install.sh
 ```
 
 It drops `muxai` in `~/.local/bin` and prints a PATH hint if that directory isn't on
-your `PATH`. Set `MUXAI_INSTALL_DIR` to choose another directory or `MUXAI_VERSION`
-to select a release tag. On Linux, use a release that provides a Linux archive or
-build from source.
+your `PATH`. Set `MUXAI_INSTALL_DIR` / `--install-dir` to choose another directory,
+`MUXAI_VERSION` / `--version` to select a release tag, `--from-source` (or
+`MUXAI_FROM_SOURCE=1`) to build from source via `cargo`, or `--force` to bypass the
+downgrade/up-to-date guard. On Linux, pass `--from-source` if the latest release does
+not yet publish a Linux archive.
 
 The installer verifies the archive against its published SHA-256 checksum. For private
 repositories, it can download through the GitHub CLI after `gh auth login`.
@@ -37,8 +39,8 @@ repositories, it can download through the GitHub CLI after `gh auth login`.
 **From source.** Needs Rust stable via [rustup](https://rustup.rs):
 
 ```sh
-cargo install --git https://github.com/joseph-zhong/mux-ai   # from anywhere
-cargo install --path .                                       # from a clone
+make install                                                 # from a clone (installs to ~/.local/bin)
+cargo install --git https://github.com/joseph-zhong/mux-ai   # from anywhere (installs to ~/.cargo/bin)
 cargo build --release                                        # or just build it
 ```
 
