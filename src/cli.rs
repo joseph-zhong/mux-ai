@@ -49,4 +49,19 @@ pub enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Update muxai to the latest GitHub release (or reinstall from source).
+    Update {
+        /// Install a specific release tag (e.g. `v0.7.0`) instead of the latest release.
+        #[arg(long, conflicts_with_all = ["from_source", "path"])]
+        version: Option<String>,
+        /// Build and install from GitHub main instead of downloading a prebuilt release.
+        #[arg(long, conflicts_with = "path")]
+        from_source: bool,
+        /// Build and install from a local mux-ai git checkout.
+        #[arg(long, value_name = "DIR")]
+        path: Option<PathBuf>,
+        /// Reinstall even when already at the target version or when the release is older.
+        #[arg(long)]
+        force: bool,
+    },
 }
