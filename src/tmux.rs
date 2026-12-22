@@ -197,18 +197,35 @@ fn configure_clipboard_on(socket: &str) -> Result<()> {
 /// `new-session -d` when global `window-size` is `manual`) and flip each tile window
 /// to `manual` per-window inside `resize_window`.
 ///
-/// The two hooks undo manual sizing for attaches made outside the dashboard: on attach,
-/// and on every later terminal resize, `-A` snaps the window to the attached client.
-/// They only fire when a client exists, i.e. only while someone is attached — the
-/// dashboard itself is not a tmux client, so tile sizing is untouched.
+/// The hooks hand sizing back to `window-size latest` per window whenever a client
+/// attaches, resizes, or becomes active — instead of `resize-window -A`, which sized to
+/// the *largest* attached client (overflowing smaller Ghostty/laptop windows with
+/// `window_bigger=1`) and re-locked `window-size` to `manual`. They only fire when a
+/// client exists, so detached tile sizing is untouched.
 fn configure_window_sizing() -> Result<()> {
     configure_window_sizing_on(SOCKET)
 }
 
 fn configure_window_sizing_on(socket: &str) -> Result<()> {
     run_ok(tmux_on(socket).args(["set-option", "-g", "window-size", "latest"]))?;
-    run_ok(tmux_on(socket).args(["set-hook", "-g", "client-attached", "resize-window -A"]))?;
-    run_ok(tmux_on(socket).args(["set-hook", "-g", "client-resized", "resize-window -A"]))?;
+    for hook in ["client-attached", "client-resized"] {
+        run_ok(tmux_on(socket).args(["set-hook", "-g", hook, "set-option -w window-size latest"]))?;
+    }
+    // `client-focus-in` (tmux 3.2+) and `client-active` (tmux 3.3+) recover if an older
+    // dashboard left an attached window in `manual`; ignore on older tmux versions.
+    for hook in ["client-active", "client-focus-in"] {
+        let _ = tmux_on(socket)
+            .args(["set-hook", "-g", hook, "set-option -w window-size latest"])
+            .output();
+    }
+    // Also heal any already-attached windows left stuck in `manual` on a running server.
+    if let Ok(live) = window_sizes_on(socket) {
+        for (name, window) in live {
+            if window.attached {
+                let _ = follow_client_on(socket, &name);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -223,7 +240,11 @@ pub fn sanitize_name(name: &str) -> String {
 /// Hand a window's sizing back to whoever attaches to it. `resize_window` leaves
 /// `window-size` at `manual`, which outlives the attach.
 pub fn follow_client(name: &str) -> Result<()> {
-    run_ok(tmux().args(["set-option", "-w", "-t", name, "window-size", "latest"]))?;
+    follow_client_on(SOCKET, name)
+}
+
+fn follow_client_on(socket: &str, name: &str) -> Result<()> {
+    run_ok(tmux_on(socket).args(["set-option", "-w", "-t", name, "window-size", "latest"]))?;
     Ok(())
 }
 
@@ -231,16 +252,35 @@ pub fn resize_window(name: &str, width: u16, height: u16) -> Result<()> {
     resize_window_on(SOCKET, name, width, height)
 }
 
+fn tmux_quote(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        if matches!(ch, '\\' | '"' | '$') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+/// Atomically resize a session's window only while zero clients are attached. Checking
+/// `#{session_attached}` inside tmux's own command queue closes the race where a
+/// background dashboard polls `attached=0`, a client attaches, and the stale poll then
+/// shrinks the live client back down to tile size.
 fn resize_window_on(socket: &str, name: &str, width: u16, height: u16) -> Result<()> {
-    run_ok(tmux_on(socket).args(["set-option", "-w", "-t", name, "window-size", "manual"]))?;
+    let target = tmux_quote(name);
+    let body = format!(
+        "set-option -w -t {target} window-size manual ; resize-window -t {target} -x {width} -y {height}"
+    );
     run_ok(tmux_on(socket).args([
-        "resize-window",
+        "if-shell",
         "-t",
         name,
-        "-x",
-        &width.to_string(),
-        "-y",
-        &height.to_string(),
+        "-F",
+        "#{==:#{session_attached},0}",
+        &body,
     ]))?;
     Ok(())
 }
@@ -486,11 +526,12 @@ mod tests {
     use super::{
         clear_window_owner_on, configure_clipboard_on, configure_window_sizing_on, parse_sessions,
         parse_window_sizes, resize_window_on, run_ok, sanitize_name, set_window_owner_on, tmux_on,
-        window_sizes_on, OwnerLease, WindowState,
+        tmux_quote, window_sizes_on, OwnerLease, WindowState,
     };
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::process::Command;
+    use std::time::{Duration, Instant};
 
     struct ServerGuard(String);
 
@@ -674,5 +715,144 @@ mod tests {
         assert_eq!(sanitize_name("fix-josephzho.ng"), "fix-josephzho-ng");
         assert_eq!(sanitize_name("a:b.c"), "a-b-c");
         assert_eq!(sanitize_name("already-fine"), "already-fine");
+    }
+
+    #[test]
+    fn tmux_quote_escapes_special_characters() {
+        assert_eq!(tmux_quote("simple"), "\"simple\"");
+        assert_eq!(tmux_quote("my session"), "\"my session\"");
+        assert_eq!(tmux_quote(r#"a"b\c$d"#), r#""a\"b\\c\$d""#);
+    }
+
+    fn wait_for_window(
+        socket: &str,
+        session: &str,
+        expected: (u16, u16),
+        timeout: Duration,
+    ) -> WindowState {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let sizes = window_sizes_on(socket).expect("query window sizes");
+            if let Some(state) = sizes.get(session) {
+                if (state.width, state.height) == expected {
+                    return state.clone();
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for '{session}' to reach {expected:?}; got {:?}",
+                    sizes.get(session)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn smaller_second_client_fits_window_and_resize_guard_skips_attached_sessions() {
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let pid = std::process::id();
+        let socket = format!("muxai-fit-test-{pid}");
+        let harness = format!("muxai-fit-harness-{pid}");
+        let _guard = ServerGuard(socket.clone());
+        let _harness_guard = ServerGuard(harness.clone());
+
+        run_ok(tmux_on(&socket).args([
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "app",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "sleep 30",
+        ]))
+        .expect("create app session");
+        run_ok(tmux_on(&socket).args([
+            "new-session",
+            "-d",
+            "-s",
+            "idle",
+            "-x",
+            "80",
+            "-y",
+            "24",
+            "sleep 30",
+        ]))
+        .expect("create idle session");
+        configure_window_sizing_on(&socket).expect("configure window sizing");
+        resize_window_on(&socket, "app", 42, 18).expect("tile-size detached app");
+
+        // Attach a large client (200x60): window snaps to 200x59 (minus status line).
+        let attach_cmd = format!("env -u TMUX tmux -L {socket} attach-session -t app");
+        run_ok(tmux_on(&harness).args([
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "c1",
+            "-x",
+            "200",
+            "-y",
+            "60",
+            &attach_cmd,
+        ]))
+        .expect("attach large client");
+        wait_for_window(&socket, "app", (200, 59), Duration::from_secs(3));
+
+        // A racing dashboard tile-resize must not shrink the attached window, while
+        // detached sessions still resize normally.
+        resize_window_on(&socket, "app", 42, 18).expect("guarded resize on attached app");
+        resize_window_on(&socket, "idle", 42, 18).expect("guarded resize on detached idle");
+        let sizes = window_sizes_on(&socket).expect("read sizes after guarded resize");
+        assert_eq!((sizes["app"].width, sizes["app"].height), (200, 59));
+        assert_eq!((sizes["idle"].width, sizes["idle"].height), (42, 18));
+
+        // Attach a smaller client (120x40): `window-size latest` shrinks to fit the
+        // newer client so it never overflows (`window_bigger=0`).
+        run_ok(tmux_on(&harness).args([
+            "new-session",
+            "-d",
+            "-s",
+            "c2",
+            "-x",
+            "120",
+            "-y",
+            "40",
+            &attach_cmd,
+        ]))
+        .expect("attach smaller client");
+        wait_for_window(&socket, "app", (120, 39), Duration::from_secs(3));
+        let bigger =
+            run_ok(tmux_on(&socket).args(["list-clients", "-t", "app", "-F", "#{window_bigger}"]))
+                .expect("query window_bigger");
+        assert!(
+            bigger.lines().all(|line| line.trim() == "0"),
+            "expected every client to fit without overflow, got:\n{bigger}"
+        );
+
+        // Resizing the active smaller client updates the window immediately.
+        run_ok(tmux_on(&harness).args(["resize-window", "-t", "c2", "-x", "150", "-y", "50"]))
+            .expect("resize smaller client");
+        wait_for_window(&socket, "app", (150, 49), Duration::from_secs(3));
+
+        // Detaching the smaller client snaps the window back to the remaining client.
+        run_ok(tmux_on(&harness).args(["kill-session", "-t", "c2"])).expect("detach c2");
+        wait_for_window(&socket, "app", (200, 59), Duration::from_secs(3));
+
+        // If an attached session was left stuck in `manual` (e.g. by an older binary),
+        // `configure_window_sizing_on` heals it back to the attached client's size.
+        run_ok(tmux_on(&socket).args(["set-option", "-w", "-t", "app", "window-size", "manual"]))
+            .expect("force manual");
+        run_ok(tmux_on(&socket).args(["resize-window", "-t", "app", "-x", "60", "-y", "20"]))
+            .expect("shrink attached window");
+        configure_window_sizing_on(&socket).expect("heal attached manual window");
+        wait_for_window(&socket, "app", (200, 59), Duration::from_secs(3));
     }
 }
